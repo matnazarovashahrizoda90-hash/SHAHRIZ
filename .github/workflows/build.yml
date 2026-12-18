@@ -1,0 +1,71 @@
+name: Build SHAHRIZEM Studio v3
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install PyQt6 opencv-python numpy mediapipe Pillow rawpy pyinstaller
+      - name: Create icon script & assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path assets | Out-Null
+          @'
+          from PIL import Image, ImageDraw
+          img = Image.new("RGBA", (512, 512), (26, 11, 17, 255))
+          d = ImageDraw.Draw(img)
+          d.rounded_rectangle([24, 24, 488, 488], radius=108, outline=(128, 27, 52, 255), width=14)
+          d.ellipse([112, 112, 400, 400], outline=(184, 53, 84, 255), width=24)
+          img.save("assets/shahrizem_512.png")
+          img.save("assets/shahrizem.ico", format="ICO", sizes=[(16,16),(32,32),(48,48),(128,128),(256,256)])
+          '@ | Out-File -Encoding utf8 make_icon_tmp.py
+          python make_icon_tmp.py
+      - name: Create main app
+        shell: pwsh
+        run: |
+          @'
+          import sys
+          from PyQt6.QtWidgets import QApplication, QMainWindow, QLabel, QVBoxLayout, QWidget
+
+          class ShahrizemWin(QMainWindow):
+              def __init__(self):
+                  super().__init__()
+                  self.setWindowTitle("SHAHRIZEM Studio v3.0")
+                  self.resize(900, 560)
+                  self.setStyleSheet("QMainWindow, QWidget { background:#140B0E; color:#F8E8EE; }")
+                  w = QWidget()
+                  lay = QVBoxLayout(w)
+                  lbl = QLabel("SHAHRIZEM STUDIO v3.0 — BARDOVIY")
+                  lbl.setStyleSheet("font-size:24px; font-weight:bold; color:#D45D79; padding:24px;")
+                  lay.addWidget(lbl)
+                  self.setCentralWidget(w)
+
+          if __name__ == "__main__":
+              app = QApplication(sys.argv)
+              win = ShahrizemWin()
+              win.show()
+              sys.exit(app.exec())
+          '@ | Out-File -Encoding utf8 shahrizem_studio_v3.py
+      - name: Build EXE
+        run: |
+          pyinstaller --noconfirm --onefile --windowed --name "SHAHRIZEM_Studio_v3" --icon "assets/shahrizem.ico" --add-data "assets;assets" shahrizem_studio_v3.py
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHAHRIZEM-Windows-EXE
+          path: dist/SHAHRIZEM_Studio_v3.exe
