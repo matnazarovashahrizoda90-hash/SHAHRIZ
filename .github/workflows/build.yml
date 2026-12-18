@@ -17,11 +17,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install PyQt6 opencv-python numpy mediapipe Pillow rawpy pyinstaller
-      - name: Create icon script & assets
+
+      - name: Generate burgundy icons
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path assets | Out-Null
@@ -35,35 +37,475 @@ jobs:
           img.save("assets/shahrizem.ico", format="ICO", sizes=[(16,16),(32,32),(48,48),(128,128),(256,256)])
           '@ | Out-File -Encoding utf8 make_icon_tmp.py
           python make_icon_tmp.py
-      - name: Create main app
+
+      - name: Write SHAHRIZEM Studio v3 app
         shell: pwsh
         run: |
           @'
+          import json
+          import os
           import sys
-          from PyQt6.QtWidgets import QApplication, QMainWindow, QLabel, QVBoxLayout, QWidget
+          import cv2
+          import numpy as np
+          from PyQt6.QtCore import Qt, QThread, pyqtSignal
+          from PyQt6.QtGui import QColor, QImage, QPixmap
+          from PyQt6.QtWidgets import (
+              QApplication, QComboBox, QFileDialog, QGroupBox, QHBoxLayout,
+              QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton,
+              QSlider, QTabWidget, QVBoxLayout, QWidget,
+          )
 
-          class ShahrizemWin(QMainWindow):
+          try:
+              import rawpy
+          except Exception:
+              rawpy = None
+
+          try:
+              import mediapipe as mp
+              mp_face = mp.solutions.face_mesh.FaceMesh(
+                  static_image_mode=True, max_num_faces=3, refine_landmarks=False
+              )
+          except Exception:
+              mp_face = None
+
+
+          def resource_path(rel: str) -> str:
+              base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+              return os.path.join(base, rel)
+
+
+          def load_cube_lut(path: str):
+              size = 0
+              table = []
+              with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                  for line in f:
+                      s = line.strip()
+                      if not s or s.startswith("#"):
+                          continue
+                      if s.startswith("LUT_3D_SIZE"):
+                          size = int(s.split()[1])
+                      else:
+                          parts = s.split()
+                          if len(parts) == 3:
+                              try:
+                                  table.append([float(parts[0]), float(parts[1]), float(parts[2])])
+                              except ValueError:
+                                  pass
+              if size > 0 and len(table) == size ** 3:
+                  return size, np.array(table, dtype=np.float32).reshape((size, size, size, 3))
+              return None
+
+
+          def apply_cube_lut(img_rgb: np.ndarray, lut_data) -> np.ndarray:
+              size, grid = lut_data
+              scaled = np.clip(img_rgb, 0.0, 1.0) * (size - 1)
+              idx = np.clip(np.round(scaled).astype(np.int32), 0, size - 1)
+              return grid[idx[..., 0], idx[..., 1], idx[..., 2]]
+
+
+          class EngineV3:
+              def __init__(self):
+                  self.lut = None
+
+              def load_image(self, path: str) -> np.ndarray:
+                  ext = os.path.splitext(path)[1].lower()
+                  if ext in {".cr3", ".nef", ".arw", ".dng", ".orf", ".rw2", ".pef", ".raf"} and rawpy is not None:
+                      with rawpy.imread(path) as raw:
+                          rgb = raw.postprocess(use_camera_wb=True, no_auto_bright=False, output_bps=8)
+                      return rgb.astype(np.float32) / 255.0
+                  bgr = cv2.imread(path, cv2.IMREAD_COLOR)
+                  if bgr is None:
+                      raise RuntimeError("Rasmni ochib bo'lmadi.")
+                  return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+
+              def skin_mask(self, rgb_u8: np.ndarray) -> np.ndarray:
+                  h, w = rgb_u8.shape[:2]
+                  mask = np.zeros((h, w), dtype=np.float32)
+                  if mp_face is not None:
+                      res = mp_face.process(rgb_u8)
+                      if res and res.multi_face_landmarks:
+                          pts_all = []
+                          for lm in res.multi_face_landmarks:
+                              pts = np.array([[int(p.x * w), int(p.y * h)] for p in lm.landmark], dtype=np.int32)
+                              hull = cv2.convexHull(pts)
+                              pts_all.append(hull)
+                          cv2.fillPoly(mask, pts_all, 1.0)
+                  ycrcb = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2YCrCb)
+                  cb_mask = cv2.inRange(ycrcb, (0, 133, 77), (255, 173, 127)).astype(np.float32) / 255.0
+                  if np.any(mask > 0):
+                      mask = np.clip(mask * 0.75 + cb_mask * 0.35, 0.0, 1.0)
+                  else:
+                      mask = cb_mask
+                  return cv2.GaussianBlur(mask, (31, 31), 0)
+
+              def process(self, base_rgb: np.ndarray, p: dict) -> np.ndarray:
+                  img = base_rgb.copy()
+
+                  # Exposure & Contrast
+                  ev = p.get("exposure", 0.0)
+                  img = np.clip(img * (2.0 ** ev), 0.0, 1.0)
+                  contrast = 1.0 + p.get("contrast", 0.0)
+                  img = np.clip((img - 0.5) * contrast + 0.5, 0.0, 1.0)
+
+                  # 3-Way Color Wheels (Lift / Gamma / Gain)
+                  lift = np.array(p.get("lift", [0.0, 0.0, 0.0]), dtype=np.float32)
+                  gamma = 1.0 + np.array(p.get("gamma", [0.0, 0.0, 0.0]), dtype=np.float32) * 0.4
+                  gain = 1.0 + np.array(p.get("gain", [0.0, 0.0, 0.0]), dtype=np.float32) * 0.5
+                  img = np.clip(img * gain + lift * (1.0 - img), 0.0, 1.0)
+                  img = np.clip(np.power(np.clip(img, 1e-4, 1.0), 1.0 / np.clip(gamma, 0.3, 2.5)), 0.0, 1.0)
+
+                  # Saturation & HSL
+                  u8 = np.clip(img * 255.0, 0, 255).astype(np.uint8)
+                  hsv = cv2.cvtColor(u8, cv2.COLOR_RGB2HSV).astype(np.float32)
+                  sat = 1.0 + p.get("saturation", 0.0)
+                  hsv[..., 1] = np.clip(hsv[..., 1] * sat, 0, 255)
+                  hue_shift = p.get("hue_shift", 0.0)
+                  if abs(hue_shift) > 0.01:
+                      hsv[..., 0] = (hsv[..., 0] + hue_shift) % 180.0
+                  img = cv2.cvtColor(np.clip(hsv, 0, 255).astype(np.uint8), cv2.COLOR_HSV2RGB).astype(np.float32) / 255.0
+
+                  # AI Skin Smoothing & Brighten
+                  smooth = p.get("skin_smooth", 0.0)
+                  bright = p.get("face_brighten", 0.0)
+                  if smooth > 0.01 or bright > 0.01:
+                      u8_now = np.clip(img * 255.0, 0, 255).astype(np.uint8)
+                      mask = self.skin_mask(u8_now)[..., None]
+                      if smooth > 0.01:
+                          blur = cv2.bilateralFilter(u8_now, 9, 55, 55).astype(np.float32) / 255.0
+                          img = img * (1.0 - mask * smooth) + blur * (mask * smooth)
+                      if bright > 0.01:
+                          img = np.clip(img + mask * bright * 0.18, 0.0, 1.0)
+
+                  # 3D LUT
+                  if self.lut is not None and p.get("lut_strength", 1.0) > 0.01:
+                      lut_out = apply_cube_lut(img, self.lut)
+                      s = p.get("lut_strength", 1.0)
+                      img = img * (1.0 - s) + lut_out * s
+
+                  # Watermark (burgundy)
+                  if p.get("watermark", False):
+                      out_u8 = np.clip(img * 255.0, 0, 255).astype(np.uint8)
+                      overlay = out_u8.copy()
+                      h, w = out_u8.shape[:2]
+                      scale = max(0.6, min(w, h) / 1400.0)
+                      cv2.putText(
+                          overlay, "SHAHRIZEM STUDIO", (int(w * 0.03), int(h * 0.95)),
+                          cv2.FONT_HERSHEY_SIMPLEX, scale, (128, 27, 52), max(2, int(scale * 2.5)), cv2.LINE_AA
+                      )
+                      img = (out_u8 * 0.72 + overlay * 0.28).astype(np.float32) / 255.0
+
+                  return np.clip(img, 0.0, 1.0)
+
+
+          class BatchWorker(QThread):
+              progress = pyqtSignal(int, int)
+              done = pyqtSignal(str)
+
+              def __init__(self, files, out_dir, params, lut_path):
+                  super().__init__()
+                  self.files = files
+                  self.out_dir = out_dir
+                  self.params = params
+                  self.lut_path = lut_path
+
+              def run(self):
+                  eng = EngineV3()
+                  if self.lut_path:
+                      eng.lut = load_cube_lut(self.lut_path)
+                  total = len(self.files)
+                  for i, f in enumerate(self.files, 1):
+                      try:
+                          base = eng.load_image(f)
+                          out = eng.process(base, self.params)
+                          bgr = cv2.cvtColor((out * 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+                          name = os.path.splitext(os.path.basename(f))[0] + "_shahrizem.jpg"
+                          cv2.imwrite(os.path.join(self.out_dir, name), bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                      except Exception:
+                          pass
+                      self.progress.emit(i, total)
+                  self.done.emit(f"Tayyor: {total} ta rasm {self.out_dir} ga saqlandi.")
+
+
+          class ShahrizemStudio(QMainWindow):
               def __init__(self):
                   super().__init__()
                   self.setWindowTitle("SHAHRIZEM Studio v3.0")
-                  self.resize(900, 560)
-                  self.setStyleSheet("QMainWindow, QWidget { background:#140B0E; color:#F8E8EE; }")
-                  w = QWidget()
-                  lay = QVBoxLayout(w)
-                  lbl = QLabel("SHAHRIZEM STUDIO v3.0 — BARDOVIY")
-                  lbl.setStyleSheet("font-size:24px; font-weight:bold; color:#D45D79; padding:24px;")
-                  lay.addWidget(lbl)
-                  self.setCentralWidget(w)
+                  self.resize(1280, 800)
+                  ico = resource_path("assets/shahrizem.ico")
+                  if os.path.exists(ico):
+                      from PyQt6.QtGui import QIcon
+                      self.setWindowIcon(QIcon(ico))
+
+                  self.engine = EngineV3()
+                  self.lut_path = None
+                  self.base_rgb = None
+                  self.current_rgb = None
+                  self.show_before = False
+                  self.worker = None
+
+                  self.setStyleSheet(self.burgundy_css())
+                  self.init_ui()
+
+              def burgundy_css(self) -> str:
+                  return """
+                  QMainWindow, QWidget { background-color: #140B0E; color: #F3E8EC; font-family: 'Segoe UI', sans-serif; font-size: 12px; }
+                  #TopBar { background-color: #1F1016; border-bottom: 1px solid #4A1926; padding: 6px 10px; }
+                  #Logo { font-size: 18px; font-weight: bold; letter-spacing: 3px; color: #F8E8EE; }
+                  QPushButton, QComboBox { background-color: #2B151D; color: #F9EEF2; border: 1px solid #6E2337; padding: 6px 12px; border-radius: 4px; }
+                  QPushButton:hover { background-color: #461B29; border-color: #A8324E; }
+                  QPushButton:checked { background-color: #801B34; color: #FFF5F8; border: 1px solid #C94A68; font-weight: bold; }
+                  #PrimaryBtn { background-color: #801B34; color: #FFF5F8; font-weight: bold; border: 1px solid #B83554; }
+                  #PrimaryBtn:hover { background-color: #9E2442; }
+                  QTabWidget::pane { border-left: 1px solid #4A1926; background-color: #1C0E14; }
+                  QTabBar::tab { background: #1C0E14; color: #C79AA8; padding: 10px 14px; border-bottom: 2px solid transparent; }
+                  QTabBar::tab:selected { color: #FFFFFF; border-bottom: 2px solid #9E2442; }
+                  QGroupBox { border: 1px solid #4A1926; border-radius: 6px; margin-top: 10px; padding-top: 12px; font-weight: bold; color: #D45D79; }
+                  QSlider::groove:horizontal { height: 4px; background: #381721; border-radius: 2px; }
+                  QSlider::handle:horizontal { background: #9E2442; border: 1px solid #E07A92; width: 13px; height: 13px; margin: -5px 0; border-radius: 6px; }
+                  QProgressBar { border: 1px solid #6E2337; border-radius: 4px; background: #1C0E14; text-align: center; }
+                  QProgressBar::chunk { background-color: #9E2442; }
+                  """
+
+              def make_slider(self, min_v, max_v, val, label_text):
+                  box = QVBoxLayout()
+                  lbl = QLabel(f"{label_text}: {val}")
+                  s = QSlider(Qt.Orientation.Horizontal)
+                  s.setRange(min_v, max_v)
+                  s.setValue(val)
+                  s.valueChanged.connect(lambda v: (lbl.setText(f"{label_text}: {v}"), self.render_preview()))
+                  box.addWidget(lbl)
+                  box.addWidget(s)
+                  return box, s
+
+              def init_ui(self):
+                  root = QWidget()
+                  self.setCentralWidget(root)
+                  main = QVBoxLayout(root)
+                  main.setContentsMargins(0, 0, 0, 0)
+                  main.setSpacing(0)
+
+                  top = QWidget()
+                  top.setObjectName("TopBar")
+                  tlay = QHBoxLayout(top)
+                  logo = QLabel("SHAHRIZEM")
+                  logo.setObjectName("Logo")
+                  badge = QLabel("STUDIO v3.0")
+                  badge.setStyleSheet("color: #D45D79; font-weight: bold;")
+                  btn_open = QPushButton("Open RAW / Image")
+                  btn_open.clicked.connect(self.open_image)
+                  btn_lut = QPushButton("Load .cube LUT")
+                  btn_lut.clicked.connect(self.load_lut)
+                  btn_preset_save = QPushButton("Save .shahrizem")
+                  btn_preset_save.clicked.connect(self.save_preset)
+                  btn_preset_load = QPushButton("Load Preset")
+                  btn_preset_load.clicked.connect(self.load_preset)
+                  self.btn_before = QPushButton("Before / After")
+                  self.btn_before.setCheckable(True)
+                  self.btn_before.toggled.connect(self.toggle_before)
+                  btn_export = QPushButton("Export JPG")
+                  btn_export.setObjectName("PrimaryBtn")
+                  btn_export.clicked.connect(self.export_image)
+                  btn_batch = QPushButton("Batch Export")
+                  btn_batch.clicked.connect(self.batch_export)
+
+                  for w in [logo, badge, btn_open, btn_lut, btn_preset_load, btn_preset_save, self.btn_before, btn_batch, btn_export]:
+                      tlay.addWidget(w)
+                  tlay.addStretch()
+                  main.addWidget(top)
+
+                  body = QHBoxLayout()
+                  self.canvas = QLabel("RAW (.cr3, .nef, .arw) yoki JPG/PNG rasmni oching")
+                  self.canvas.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                  self.canvas.setStyleSheet("background: #0D0609; color: #C79AA8; font-size: 16px;")
+                  body.addWidget(self.canvas, stretch=3)
+
+                  tabs = QTabWidget()
+                  tabs.setFixedWidth(360)
+
+                  # Color & HSL
+                  tab_color = QWidget()
+                  c_lay = QVBoxLayout(tab_color)
+                  g_light = QGroupBox("Light & Tone")
+                  gl = QVBoxLayout(g_light)
+                  b_exp, self.s_exp = self.make_slider(-200, 200, 0, "Exposure (x0.01 EV)")
+                  b_con, self.s_con = self.make_slider(-50, 80, 0, "Contrast (%)")
+                  gl.addLayout(b_exp); gl.addLayout(b_con)
+                  c_lay.addWidget(g_light)
+
+                  g_hsl = QGroupBox("Color & HSL")
+                  gh = QVBoxLayout(g_hsl)
+                  b_sat, self.s_sat = self.make_slider(-80, 100, 0, "Saturation (%)")
+                  b_hue, self.s_hue = self.make_slider(-45, 45, 0, "Hue Shift")
+                  gh.addLayout(b_sat); gh.addLayout(b_hue)
+                  c_lay.addWidget(g_hsl)
+                  c_lay.addStretch()
+                  tabs.addTab(tab_color, "Color")
+
+                  # 3-Way Wheels & LUT
+                  tab_wheels = QWidget()
+                  w_lay = QVBoxLayout(tab_wheels)
+                  g_w = QGroupBox("3-Way Wheels (Warm/Cool)")
+                  gw = QVBoxLayout(g_w)
+                  b_lift, self.s_lift = self.make_slider(-30, 30, 0, "Lift (Shadows)")
+                  b_gamma, self.s_gamma = self.make_slider(-50, 50, 0, "Gamma (Midtones)")
+                  b_gain, self.s_gain = self.make_slider(-50, 50, 0, "Gain (Highlights)")
+                  gw.addLayout(b_lift); gw.addLayout(b_gamma); gw.addLayout(b_gain)
+                  w_lay.addWidget(g_w)
+
+                  g_lut = QGroupBox("3D LUT & Watermark")
+                  glu = QVBoxLayout(g_lut)
+                  b_lut, self.s_lut = self.make_slider(0, 100, 100, "LUT Strength (%)")
+                  self.btn_wm = QPushButton("Burgundy Watermark")
+                  self.btn_wm.setCheckable(True)
+                  self.btn_wm.toggled.connect(lambda _: self.render_preview())
+                  glu.addLayout(b_lut); glu.addWidget(self.btn_wm)
+                  w_lay.addWidget(g_lut)
+                  w_lay.addStretch()
+                  tabs.addTab(tab_wheels, "3-Way & LUT")
+
+                  # AI Retouch
+                  tab_ai = QWidget()
+                  a_lay = QVBoxLayout(tab_ai)
+                  g_ai = QGroupBox("AI Portrait Retouch")
+                  ga = QVBoxLayout(g_ai)
+                  b_sm, self.s_smooth = self.make_slider(0, 100, 0, "Skin Smoothing (%)")
+                  b_br, self.s_bright = self.make_slider(0, 100, 0, "Face Brighten (%)")
+                  ga.addLayout(b_sm); ga.addLayout(b_br)
+                  a_lay.addWidget(g_ai)
+                  a_lay.addStretch()
+                  tabs.addTab(tab_ai, "AI Retouch")
+
+                  body.addWidget(tabs)
+                  main.addLayout(body, stretch=1)
+
+                  self.progress = QProgressBar()
+                  self.progress.setVisible(False)
+                  main.addWidget(self.progress)
+
+              def params(self) -> dict:
+                  lift_v = self.s_lift.value() / 300.0
+                  gamma_v = self.s_gamma.value() / 100.0
+                  gain_v = self.s_gain.value() / 100.0
+                  return {
+                      "exposure": self.s_exp.value() / 100.0,
+                      "contrast": self.s_con.value() / 100.0,
+                      "saturation": self.s_sat.value() / 100.0,
+                      "hue_shift": float(self.s_hue.value()),
+                      "lift": [lift_v, lift_v * 0.7, lift_v * 0.8],
+                      "gamma": [gamma_v, gamma_v, gamma_v],
+                      "gain": [gain_v, gain_v, gain_v],
+                      "lut_strength": self.s_lut.value() / 100.0,
+                      "skin_smooth": self.s_smooth.value() / 100.0,
+                      "face_brighten": self.s_bright.value() / 100.0,
+                      "watermark": self.btn_wm.isChecked(),
+                  }
+
+              def open_image(self):
+                  path, _ = QFileDialog.getOpenFileName(
+                      self, "Rasm tanlash", "",
+                      "Images & RAW (*.jpg *.jpeg *.png *.cr3 *.nef *.arw *.dng);;All (*.*)"
+                  )
+                  if not path:
+                      return
+                  try:
+                      self.base_rgb = self.engine.load_image(path)
+                      self.render_preview()
+                  except Exception as e:
+                      QMessageBox.critical(self, "Xato", str(e))
+
+              def load_lut(self):
+                  path, _ = QFileDialog.getOpenFileName(self, "3D LUT tanlash", "", "Cube LUT (*.cube)")
+                  if not path:
+                      return
+                  lut = load_cube_lut(path)
+                  if lut is None:
+                      QMessageBox.warning(self, "LUT", ".cube faylni o'qib bo'lmadi.")
+                      return
+                  self.lut_path = path
+                  self.engine.lut = lut
+                  self.render_preview()
+
+              def save_preset(self):
+                  path, _ = QFileDialog.getSaveFileName(self, "Preset saqlash", "preset.shahrizem", "SHAHRIZEM (*.shahrizem)")
+                  if path:
+                      with open(path, "w", encoding="utf-8") as f:
+                          json.dump(self.params(), f, indent=2)
+
+              def load_preset(self):
+                  path, _ = QFileDialog.getOpenFileName(self, "Preset ochish", "", "SHAHRIZEM (*.shahrizem)")
+                  if not path:
+                      return
+                  with open(path, "r", encoding="utf-8") as f:
+                      d = json.load(f)
+                  self.s_exp.setValue(int(d.get("exposure", 0) * 100))
+                  self.s_con.setValue(int(d.get("contrast", 0) * 100))
+                  self.s_sat.setValue(int(d.get("saturation", 0) * 100))
+                  self.s_hue.setValue(int(d.get("hue_shift", 0)))
+                  self.s_smooth.setValue(int(d.get("skin_smooth", 0) * 100))
+                  self.s_bright.setValue(int(d.get("face_brighten", 0) * 100))
+                  self.btn_wm.setChecked(bool(d.get("watermark", False)))
+                  self.render_preview()
+
+              def toggle_before(self, checked: bool):
+                  self.show_before = checked
+                  self.render_preview()
+
+              def render_preview(self):
+                  if self.base_rgb is None:
+                      return
+                  if self.show_before:
+                      rgb = self.base_rgb
+                  else:
+                      h, w = self.base_rgb.shape[:2]
+                      scale = min(1.0, 1400.0 / max(h, w))
+                      src = cv2.resize(self.base_rgb, (int(w * scale), int(h * scale))) if scale < 1.0 else self.base_rgb
+                      rgb = self.engine.process(src, self.params())
+                  self.current_rgb = rgb
+                  u8 = np.clip(rgb * 255.0, 0, 255).astype(np.uint8)
+                  h, w, ch = u8.shape
+                  qimg = QImage(u8.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
+                  pix = QPixmap.fromImage(qimg).scaled(
+                      self.canvas.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+                  )
+                  self.canvas.setPixmap(pix)
+
+              def export_image(self):
+                  if self.base_rgb is None:
+                      return
+                  path, _ = QFileDialog.getSaveFileName(self, "Eksport", "result.jpg", "JPEG (*.jpg)")
+                  if not path:
+                      return
+                  out = self.engine.process(self.base_rgb, self.params())
+                  bgr = cv2.cvtColor((out * 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+                  cv2.imwrite(path, bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                  QMessageBox.information(self, "Tayyor", "Rasm saqlandi.")
+
+              def batch_export(self):
+                  files, _ = QFileDialog.getOpenFileNames(self, "Rasmlar", "", "Images & RAW (*.jpg *.jpeg *.png *.cr3 *.nef *.arw)")
+                  if not files:
+                      return
+                  out_dir = QFileDialog.getExistingDirectory(self, "Chiqish papkasi")
+                  if not out_dir:
+                      return
+                  self.progress.setVisible(True)
+                  self.progress.setValue(0)
+                  self.worker = BatchWorker(files, out_dir, self.params(), self.lut_path)
+                  self.worker.progress.connect(lambda i, t: self.progress.setValue(int(i * 100 / max(1, t))))
+                  self.worker.done.connect(lambda msg: (self.progress.setVisible(False), QMessageBox.information(self, "Batch", msg)))
+                  self.worker.start()
+
 
           if __name__ == "__main__":
               app = QApplication(sys.argv)
-              win = ShahrizemWin()
+              win = ShahrizemStudio()
               win.show()
               sys.exit(app.exec())
           '@ | Out-File -Encoding utf8 shahrizem_studio_v3.py
+
       - name: Build EXE
         run: |
-          pyinstaller --noconfirm --onefile --windowed --name "SHAHRIZEM_Studio_v3" --icon "assets/shahrizem.ico" --add-data "assets;assets" shahrizem_studio_v3.py
+          pyinstaller --noconfirm --onefile --windowed --name "SHAHRIZEM_Studio_v3" --icon "assets/shahrizem.ico" --add-data "assets;assets" --collect-all mediapipe shahrizem_studio_v3.py
+
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
         with:
